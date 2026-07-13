@@ -1,21 +1,39 @@
 # Stop execution on any error
 $ErrorActionPreference = "Stop"
 
-#az login --tenant d48594cd-9d21-483f-a3f0-b10090b34d90
+#az login --tenant 9b7dd4f7-a403-4500-afad-77b33b78b1d8 --scope "https://management.core.windows.net//.default"
 
 $ContainerAppName = "gemma-3-4b-gpu"
-$acrName = "jvllmcontainers"
+$acrName = "jvllmcontainersregistry"
 $acrLoginServer = "$acrName.azurecr.io"
 $ContainerImageName = "gemma-3-4b-gpu:latest"
 $ContainerImageFullName = "$acrLoginServer/$ContainerImageName"
 
 # Deploy infrastructure using Bicep
 Write-Host "Deploying infrastructure..." -ForegroundColor Cyan
+
+$rg= "ACA.GPU.LLM.RG"
+
+az group create --name $rg --location italynorth
+
+$errFile = [System.IO.Path]::GetTempFileName()
 az deployment group create `
-    --resource-group GPU.LLM.RG `
+    --resource-group $rg `
+    --name main `
     --template-file .\infra\main.bicep `
-    --parameters .\infra\main.parameters.json containerAppName=$ContainerAppName containerImageName=$ContainerImageFullName
-if ($LASTEXITCODE -ne 0) { throw "Infrastructure deployment failed" }
+    --parameters .\infra\main.parameters.json containerAppName=$ContainerAppName containerImageName=$ContainerImageFullName `
+    2>$errFile
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "--- Deployment error (stderr) ---" -ForegroundColor Red
+    Get-Content $errFile | Write-Host -ForegroundColor Red
+    Remove-Item $errFile -ErrorAction SilentlyContinue
+    Write-Host "--- ARM operation errors ---" -ForegroundColor Red
+    az deployment operation group list --resource-group $rg --name main `
+        --query "[?properties.provisioningState=='Failed'].{resource:properties.targetResource.resourceName, error:properties.statusMessage.error}" `
+        --output table
+    throw "Infrastructure deployment failed"
+}
+Remove-Item $errFile -ErrorAction SilentlyContinue
 
 Write-Host "Logging into ACR..." -ForegroundColor Cyan
 az acr login --name $acrName
@@ -31,36 +49,26 @@ if (-not $hfToken) {
     Write-Host "Set your HuggingFace token: `$env:HF_TOKEN = 'your_token_here'" -ForegroundColor Yellow
 }
 
-az acr build --registry $acrName --resource-group GPU.LLM.RG --image $ContainerImageName --build-arg "BUILD_TIME=$buildTime" --build-arg "HF_TOKEN=$hfToken" .
+az acr build --registry $acrName --resource-group $rg --image $ContainerImageName --build-arg "BUILD_TIME=$buildTime" --build-arg "HF_TOKEN=$hfToken" .
 if ($LASTEXITCODE -ne 0) { throw "Docker build failed" }
 
-# Delete existing container app if it exists
-Write-Host "Deleting existing container app..." -ForegroundColor Cyan
-az containerapp delete --name $ContainerAppName --resource-group GPU.LLM.RG --yes
+# Update container app with actual image and managed identity registry auth
+Write-Host "Updating container app with actual image..." -ForegroundColor Cyan
+az containerapp registry set --name $ContainerAppName `
+    --resource-group $rg `
+    --server $acrLoginServer `
+    --identity system
+if ($LASTEXITCODE -ne 0) { throw "Registry identity config failed" }
 
-Write-Host "Creating container app..." -ForegroundColor Cyan
-#create a container app with system-assigned identity
-az containerapp create --name $ContainerAppName `
-    --resource-group GPU.LLM.RG `
+az containerapp update --name $ContainerAppName `
+    --resource-group $rg `
     --image $ContainerImageFullName `
-    --cpu 8 --memory 16Gi --environment me-gpullm `
-    --registry-server $acrLoginServer `
-    --ingress 'external' --target-port 5000 --workload-profile-name NC24-A100 `
-    --env-vars NVIDIA_DRIVER_CAPABILITIES=compute,utility VLLM_GPU_MEMORY_UTILIZATION=0.70 VLLM_ENFORCE_EAGER=true `
-    --min-replicas 2 --max-replicas 2 `
-    --scale-rule-name http-concurrency --scale-rule-http-concurrency 2 `
-    --system-assigned
-if ($LASTEXITCODE -ne 0) { throw "Container app creation failed" }
+    --set-env-vars NVIDIA_DRIVER_CAPABILITIES=compute,utility VLLM_GPU_MEMORY_UTILIZATION=0.70 VLLM_ENFORCE_EAGER=true
+if ($LASTEXITCODE -ne 0) { throw "Container app update failed" }
 
-# Assign AcrPull role to the container app's managed identity
-Write-Host "Assigning AcrPull role..." -ForegroundColor Cyan
-$principalId = az containerapp show --name $ContainerAppName --resource-group GPU.LLM.RG --query identity.principalId -o tsv
-if ($LASTEXITCODE -ne 0) { throw "Failed to get principal ID" }
-
-$acrId = az acr show --name $acrName --resource-group GPU.LLM.RG --query id -o tsv
-if ($LASTEXITCODE -ne 0) { throw "Failed to get ACR ID" }
-
-az role assignment create --assignee $principalId --role AcrPull --scope $acrId
-if ($LASTEXITCODE -ne 0) { throw "Failed to assign AcrPull role" }
+az containerapp update --name $ContainerAppName `
+    --resource-group $rg `
+    --min-replicas 1 --max-replicas 1
+if ($LASTEXITCODE -ne 0) { throw "Scale config failed" }
 
 Write-Host "Deployment completed successfully!" -ForegroundColor Green
