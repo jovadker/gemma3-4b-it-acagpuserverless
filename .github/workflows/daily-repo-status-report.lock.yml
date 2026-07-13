@@ -48,9 +48,6 @@
 
 name: "Daily Repository Status Report"
 "on":
-  schedule:
-  - cron: "10 12 * * 1-5"
-    # Friendly format: daily on weekdays (scattered)
   workflow_dispatch:
     inputs:
       aw_context:
